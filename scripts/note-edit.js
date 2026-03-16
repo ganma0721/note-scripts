@@ -20,11 +20,13 @@
  * PROHIBITED: fetch(), XHR, internal API calls. All operations are GUI-only.
  */
 
-const { chromium } = require('@playwright/test');
+const { chromium } = require('playwright');
 const fs = require('fs');
+const os = require('os');
+const path = require('path');
 
 // CLI専用プロファイル（Playwright MCP serverのnote-profileと競合しない）
-const USER_DATA_DIR = process.env.NOTE_PROFILE_DIR || '/home/murakami/.cache/ms-playwright/note-cli-profile';
+const USER_DATA_DIR = process.env.NOTE_PROFILE_DIR || path.join(os.homedir(), '.cache', 'ms-playwright', 'note-cli-profile');
 
 // Parse CLI arguments: --key=value or --flag
 const args = {};
@@ -34,6 +36,74 @@ process.argv.slice(2).forEach(arg => {
     args[match[1]] = match[2] !== undefined ? match[2] : true;
   }
 });
+const JSON_OUTPUT = Boolean(args.json);
+const originalStdoutLog = console.log.bind(console);
+if (JSON_OUTPUT) {
+  console.log = (...messages) => console.error(...messages);
+  console.warn = (...messages) => console.error(...messages);
+}
+
+async function typeIntoField(page, selector, value) {
+  const field = page.locator(selector).first();
+  await field.waitFor({ state: 'visible', timeout: 15000 });
+  await field.click({ clickCount: 3 });
+
+  try {
+    await field.press('Meta+A');
+  } catch (_) {}
+  try {
+    await field.press('Control+A');
+  } catch (_) {}
+  try {
+    await field.press('Backspace');
+  } catch (_) {}
+
+  await field.type(value, { delay: 60 });
+  await field.evaluate((element) => {
+    element.dispatchEvent(new Event('input', { bubbles: true }));
+    element.dispatchEvent(new Event('change', { bubbles: true }));
+    element.blur();
+  });
+}
+
+async function findFirstSelector(page, selectors) {
+  for (const selector of selectors) {
+    if (await page.$(selector)) {
+      return selector;
+    }
+  }
+  return null;
+}
+
+async function submitLogin(page) {
+  const buttonSelectors = [
+    'button.a-button[data-type="primaryNext"]',
+    'button.a-button[data-type="primary"]',
+    'button:has-text("ログイン")',
+    'button[type="submit"]',
+  ];
+
+  for (const selector of buttonSelectors) {
+    const button = page.locator(selector).first();
+    if (await button.count() === 0) {
+      continue;
+    }
+
+    try {
+      await page.waitForFunction((sel) => {
+        const element = document.querySelector(sel);
+        return !!element && !element.disabled;
+      }, selector, { timeout: 7000 });
+      await button.click();
+      return true;
+    } catch (_) {
+      // Try next selector or keyboard fallback below.
+    }
+  }
+
+  await page.keyboard.press('Enter');
+  return false;
+}
 
 async function main() {
   const action = args.action;
@@ -58,25 +128,27 @@ async function main() {
 
   try {
     const page = await context.newPage();
+    let result = null;
 
     switch (action) {
       case 'login':
-        await loginAction(page);
+        result = await loginAction(page);
         break;
       case 'create':
         await ensureLoggedIn(page);
         if (args['body-file']) {
           const mdContent = fs.readFileSync(args['body-file'], 'utf-8');
-          await createDraft(page, args.title || '', '', { markdownContent: mdContent });
+          result = await createDraft(page, args.title || '', '', { markdownContent: mdContent });
         } else {
-          await createDraft(page, args.title || '', args.body || '');
+          result = await createDraft(page, args.title || '', args.body || '');
         }
+        result = result || {};
         if (args['cover-image']) {
           const absPath = require('path').resolve(args['cover-image']);
-          await setCoverImage(page, absPath);
+          result.coverImageApplied = await setCoverImage(page, absPath);
         }
         if (args['image-file']) {
-          await uploadImage(page, args['image-file']);
+          result.imageApplied = await uploadImage(page, args['image-file']);
         }
         break;
       case 'edit':
@@ -84,31 +156,34 @@ async function main() {
         await ensureLoggedIn(page);
         if (args['body-file']) {
           const mdContent = fs.readFileSync(args['body-file'], 'utf-8');
-          await editNote(page, args.url, '', { markdownContent: mdContent });
+          result = await editNote(page, args.url, '', { markdownContent: mdContent });
         } else {
-          await editNote(page, args.url, args.body || '');
+          result = await editNote(page, args.url, args.body || '');
         }
+        result = result || {};
         if (args['cover-image']) {
           const absPath = require('path').resolve(args['cover-image']);
-          await setCoverImage(page, absPath);
+          result.coverImageApplied = await setCoverImage(page, absPath);
         }
         if (args['image-file']) {
-          await uploadImage(page, args['image-file']);
+          result.imageApplied = await uploadImage(page, args['image-file']);
         }
         break;
       case 'publish':
         if (!args.url) { console.error('Error: --url is required for publish'); process.exit(1); }
         await ensureLoggedIn(page);
-        await publishNote(page, args.url);
+        result = await publishNote(page, args.url);
         break;
       case 'list':
         await ensureLoggedIn(page);
-        await listDrafts(page, args.username);
+        result = await listDrafts(page, args.username);
         break;
       default:
         console.error(`Unknown action: ${action}`);
         process.exit(1);
     }
+
+    return result;
   } finally {
     await context.close();
   }
@@ -161,9 +236,23 @@ async function ensureLoggedIn(page) {
       console.log('[auth] ERROR: ログインフォームが見つかりませんでした');
       return false;
     }
-    await retryField.fill(process.env.NOTE_EMAIL || '');
+    const retryEmailSelector = await findFirstSelector(page, [
+      '#email',
+      'input[name="email"]',
+      'input[type="email"]',
+      'input[name="login"]',
+      'input[placeholder*="メール"]',
+    ]);
+    await typeIntoField(page, retryEmailSelector, process.env.NOTE_EMAIL || '');
   } else {
-    await emailField.fill(process.env.NOTE_EMAIL || '');
+    const emailSelector = await findFirstSelector(page, [
+      '#email',
+      'input[name="email"]',
+      'input[type="email"]',
+      'input[name="login"]',
+      'input[placeholder*="メール"]',
+    ]);
+    await typeIntoField(page, emailSelector, process.env.NOTE_EMAIL || '');
   }
 
   const passwordField = await page.$('input[name="password"]') ||
@@ -173,8 +262,14 @@ async function ensureLoggedIn(page) {
     console.log('[auth] ERROR: パスワードフィールドが見つかりません');
     return false;
   }
-  await passwordField.fill(process.env.NOTE_PASSWORD || '');
-  await page.keyboard.press('Enter');
+  const passwordSelector = await findFirstSelector(page, [
+    '#password',
+    'input[name="password"]',
+    'input[type="password"]',
+    'input[aria-label="パスワード"]',
+  ]);
+  await typeIntoField(page, passwordSelector, process.env.NOTE_PASSWORD || '');
+  await submitLogin(page);
 
   // ログイン完了を待つ
   try {
@@ -214,31 +309,22 @@ async function performLogin(page) {
 
     // Fill email
     await page.waitForSelector('#email', { timeout: 15000 });
-    await page.fill('#email', email);
+    await typeIntoField(page, '#email', email);
     console.log('[auth] メール入力完了');
 
     // Fill password — try #password first, then aria-label fallback
-    const pwdSelector = await page.$('#password') ? '#password' : 'input[aria-label="パスワード"]';
-    await page.fill(pwdSelector, password);
+    const pwdSelector = await findFirstSelector(page, [
+      '#password',
+      'input[name="password"]',
+      'input[type="password"]',
+      'input[aria-label="パスワード"]',
+    ]);
+    await typeIntoField(page, pwdSelector, password);
     console.log('[auth] パスワード入力完了:', pwdSelector);
 
-    // Wait briefly for button to become enabled, then click regardless
-    await page.waitForTimeout(1000);
-    const btn = await page.$('button.a-button[data-type="primaryNext"]');
-    if (btn) {
-      const isDisabled = await btn.isDisabled();
-      if (isDisabled) {
-        console.log('[auth] ボタンがdisabled — 再試行中...');
-        await page.fill('#email', email);
-        await page.fill(pwdSelector, password);
-        await page.waitForTimeout(2000);
-      }
-      await btn.click();
-      console.log('[auth] ログインボタンクリック');
-    } else {
-      // Fallback: try text-based selector
-      await page.click('button:has-text("ログイン")');
-    }
+    await page.waitForTimeout(500);
+    const clicked = await submitLogin(page);
+    console.log(clicked ? '[auth] ログインボタンクリック' : '[auth] Enterで送信を試行');
 
     // Wait for redirect away from login page
     try {
@@ -286,6 +372,11 @@ async function loginAction(page) {
   await page.waitForTimeout(2000);
   console.log('[login] セッションをプロファイルに保存しました。');
   console.log('[login] 次回から --action=create などが使えます。');
+  return {
+    loggedIn: true,
+    profileDir: USER_DATA_DIR,
+    currentUrl: page.url(),
+  };
 }
 
 /**
@@ -413,6 +504,14 @@ async function editNote(page, url, newBody, options = {}) {
   await page.waitForTimeout(3000);
 
   console.log('[edit] 保存完了:', page.url());
+  const finalEditorUrl = page.url();
+  const match = finalEditorUrl.match(/\/notes\/([a-z0-9]+)/i);
+  const noteId = match ? match[1] : null;
+  return {
+    noteId,
+    noteUrl: noteId ? `https://note.com/n/${noteId}` : url,
+    editorUrl: finalEditorUrl,
+  };
 }
 
 /**
@@ -469,6 +568,12 @@ async function publishNote(page, url) {
     await page.waitForTimeout(3000);
     console.log('[publish] 完了。最終URL:', page.url());
   }
+
+  return {
+    clicked,
+    currentUrl: page.url(),
+    noteUrl: url,
+  };
 }
 
 /**
@@ -965,7 +1070,7 @@ async function uploadImage(page, imagePath, options = {}) {
 
   if (!fs.existsSync(absPath)) {
     console.error(`[image] ファイルが見つかりません: ${absPath}`);
-    return;
+    return false;
   }
 
   console.log('[image] 画像アップロード開始:', absPath);
@@ -973,7 +1078,7 @@ async function uploadImage(page, imagePath, options = {}) {
   // Ensure we are on the editor page
   if (!page.url().includes('editor.note.com')) {
     console.log('[image] エディタページではありません。スキップします。URL:', page.url());
-    return;
+    return false;
   }
 
   if (!options.skipClick) {
@@ -998,7 +1103,7 @@ async function uploadImage(page, imagePath, options = {}) {
     await page.waitForTimeout(1000);
     const saveBtn1 = await page.$('button:has-text("下書き保存")');
     if (saveBtn1) { await saveBtn1.click({ force: true }); await page.waitForTimeout(2000); console.log('[image] 画像挿入後の下書き保存完了'); }
-    return;
+    return true;
   } catch (err) {
     console.log('[image] filechooserイベントが取得できませんでした。直接input[type="file"]を試みます:', err.message);
 
@@ -1044,7 +1149,7 @@ async function uploadImage(page, imagePath, options = {}) {
     } catch (err3) {
       console.log('[image] クリップボード貼り付け失敗:', err3.message);
       console.log('[image] 画像アップロード自動化断念。手動挿入が必要です。');
-      return;
+      return false;
     }
 
   // Wait for upload to complete (image should appear in editor as <img> or figure)
@@ -1063,6 +1168,7 @@ async function uploadImage(page, imagePath, options = {}) {
     await page.waitForTimeout(2000);
     console.log('[image] 画像挿入後の下書き保存完了');
   }
+  return true;
 }
 
 /**
@@ -1252,7 +1358,25 @@ async function setCoverImage(page, imagePath) {
   }
 }
 
-main().catch(err => {
-  console.error('[error]', err.message);
-  process.exit(1);
-});
+main()
+  .then(result => {
+    if (JSON_OUTPUT) {
+      originalStdoutLog(JSON.stringify({
+        ok: true,
+        action: args.action,
+        result,
+      }));
+    }
+  })
+  .catch(err => {
+    if (JSON_OUTPUT) {
+      originalStdoutLog(JSON.stringify({
+        ok: false,
+        action: args.action || null,
+        error: err.message,
+      }));
+    } else {
+      console.error('[error]', err.message);
+    }
+    process.exit(1);
+  });

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 const { chromium } = require('playwright');
+const os = require('os');
 const path = require('path');
 
 const args = process.argv.slice(2);
@@ -11,7 +12,7 @@ if (!urlArg || !outputArg) {
 }
 const url = urlArg.replace('--url=', '');
 const outputPath = outputArg.replace('--output=', '');
-const USER_DATA_DIR = '/home/murakami/.cache/ms-playwright/note-cli-profile';
+const USER_DATA_DIR = process.env.NOTE_PROFILE_DIR || path.join(os.homedir(), '.cache', 'ms-playwright', 'note-cli-profile');
 
 (async () => {
   const ctx = await chromium.launchPersistentContext(USER_DATA_DIR, { headless: false });

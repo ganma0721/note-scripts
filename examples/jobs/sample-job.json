@@ -1,0 +1,6 @@
+{
+  "job_id": "sample-job-1",
+  "title": "自動投稿テスト",
+  "final_content": "# 自動投稿テスト\n\nこれは note bridge のサンプル実行です。\n\n## 見出し\n本文です。",
+  "publish": false
+}

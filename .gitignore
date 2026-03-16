@@ -21,3 +21,7 @@ playwright-data/
 # ローカル設定
 selectors.md
 scripts/selectors.md
+
+# ローカル実行の作業ディレクトリ
+tmp/
+queue/
